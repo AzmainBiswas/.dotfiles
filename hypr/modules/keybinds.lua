@@ -1,5 +1,6 @@
 -- local terminal    = "kitty"
-local terminal    = "alacritty"
+-- local terminal    = "alacritty"
+local terminal    = "ghostty"
 local fileManager = "dolphin"
 -- local browser     = "brave-origin"
 -- local browser     = "chromium-browser --password-store=kwallet6"

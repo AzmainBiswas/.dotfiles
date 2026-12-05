@@ -238,7 +238,7 @@ export GIT_PS1_SHOWUNTRACKEDFILES=1    # '%' if there are untracked files
 export GIT_PS1_SHOWUPSTREAM="auto"     # '<' behind, '>' ahead, '<>' diverged
 
 function bash_prompt() {
-    PS1=${pur}'[$?] '${cyn}'\w'${pur}"\$(__git_ps1 ' (%s)')"\\n${grn}' ➜  '${clr}
+    PS1=${pur}'($?) '${cyn}'\w'${pur}"\$(__git_ps1 ' (%s)')"\\n${grn}' ➜  '${clr}
     # PS1="\[$(tput setaf 196)\][ \[$(tput setaf 165)\]\u\[$(tput setaf 220)\]@\[$(tput setaf 214)\]\H \[$(tput setaf 33)\]\W\[$(tput setaf 226)\]\$(__git_ps1 ' (%s)') \[$(tput setaf 196)\]]\[$(tput sgr0)\]$ "
 }
 
@@ -246,8 +246,8 @@ function bash_prompt() {
 
 # starship
 # install: curl -sS https://starship.rs/install.sh | sh
-# bash_prompt
-eval "$(starship init bash)" #starship
+bash_prompt
+# eval "$(starship init bash)" #starship
 # print_scripts
 
 # fastfetch
