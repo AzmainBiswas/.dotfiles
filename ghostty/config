@@ -37,3 +37,5 @@ keybind = ctrl+alt+shift+arrow_left=resize_split:left,20
 keybind = ctrl+alt+shift+arrow_right=resize_split:right,20
 keybind = ctrl+alt+shift+arrow_down=resize_split:down,20
 keybind = ctrl+alt+shift+arrow_up=resize_split:up,20
+
+custom-shader = ~/.config/ghostty/shaders/cursor_warp.glsl
