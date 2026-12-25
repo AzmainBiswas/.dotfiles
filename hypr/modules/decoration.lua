@@ -11,10 +11,10 @@ hl.config({
         },
         resize_on_border = false,
         allow_tearing    = false,
-        -- layout           = "scrolling",
+        layout           = "scrolling",
         -- layout           = "master",
         -- layout           = "monocle",
-        layout           = "dwindle",
+        -- layout           = "dwindle",
     },
 
 })
