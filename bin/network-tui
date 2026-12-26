@@ -2,6 +2,7 @@
 
 import argparse
 import getpass
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -55,22 +56,30 @@ class WifiNetwork:
     security: str
 
 
-def run_cmd(args: str | list[str]) -> subprocess.CompletedProcess[str]:
-    try:
-        rep = subprocess.run(args, capture_output=True, text=True, check=True)
-    except subprocess.CalledProcessError as e:
-        print(f"Error: Command Fail with exit code {e.returncode}", file=sys.stderr)
-        print(f"Error: Command run: {e.cmd}", file=sys.stderr)  # pyright: ignore[reportAny]
-        print(f"Error: {e.stderr}", file=sys.stderr)  # pyright: ignore[reportAny]
-        sys.exit(e.returncode)
-    except FileNotFoundError:
-        print(
-            f'Error: The "{args[0]}" command does not exist on this system.',
-            file=sys.stderr,
-        )
-        sys.exit(2)
+class CommandError(Exception):
+    pass
 
-    return rep
+
+def run_cmd(
+    args: list[str], stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            args, input=stdin, capture_output=True, text=True, check=True
+        )
+    except subprocess.CalledProcessError as e:
+        message = (e.stderr or e.stdout or "").strip().removeprefix("Error: ")  # pyright: ignore[reportAny]
+        raise CommandError(
+            message or f"{args[0]} failed with exit code {e.returncode}"
+        ) from e
+    except FileNotFoundError as e:
+        raise CommandError(f'"{args[0]}" is not installed') from e
+
+
+def split_terse(line: str) -> list[str]:
+    """Split a line of `nmcli -t` output, which escapes ":" and "\\" with "\\"."""
+    fields: list[str] = re.findall(r"(?:^|:)((?:\\.|[^:\\])*)", line)
+    return [re.sub(r"\\(.)", r"\1", field) for field in fields]
 
 
 def menu_picker(options: list[str], prompt: str, backend: str) -> str | None:
@@ -97,30 +106,12 @@ def menu_picker(options: list[str], prompt: str, backend: str) -> str | None:
     return None
 
 
-def get_active_interface(target_ip: str = "8.8.8.8") -> str | None:
-    """Get the active network interface name"""
-    rep = subprocess.run(
-        ["ip", "route", "get", target_ip], capture_output=True, text=True, check=False
-    )
-
-    if rep.stderr:
-        return None
-
-    tokens = rep.stdout.split()
-    if "dev" in tokens:
-        return tokens[tokens.index("dev") + 1]
-
-    return None
-
-
 def get_network_devices() -> dict[str, NetworkDevice]:
     out = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
     devices: dict[str, NetworkDevice] = {}
     for line in out.stdout.splitlines():
-        line = line.split(":", 4)
-        devices[line[0]] = NetworkDevice(
-            name=line[0], type=line[1], state=line[2], connection=line[3]
-        )
+        name, type_, state, connection = split_terse(line)
+        devices[name] = NetworkDevice(name, type_, state, connection)
     return devices
 
 
@@ -140,12 +131,17 @@ def get_list_of_network(rescan: bool = True) -> dict[str, WifiNetwork]:
     )
     wifi_networks: dict[str, WifiNetwork] = {}
     for line in out.stdout.splitlines():
-        in_use, ssid, signal, security = line.split(":", 4)
+        in_use, ssid, signal, security = split_terse(line)
         if not ssid:
             continue
-        in_use = "*" == in_use
-        signal = int(signal)
-        wifi_networks[ssid] = WifiNetwork(in_use, ssid, signal, security)
+        network = WifiNetwork(in_use == "*", ssid, int(signal), security)
+        # Access points can share a name: keep the one in use, else the strongest.
+        known = wifi_networks.get(ssid)
+        if known is None or (network.in_use, network.signal) > (
+            known.in_use,
+            known.signal,
+        ):
+            wifi_networks[ssid] = network
     return wifi_networks
 
 
@@ -157,12 +153,23 @@ def toggle_wifi_device():
         _ = run_cmd(["nmcli", "radio", "wifi", "on"])
 
 
-def disconnect_wifi_conection():
-    active_intervace = get_active_interface()
-    if not active_intervace:
+def disconnect_connection(backend: str):
+    devices = {
+        f"{nd.connection} ({nd.name})": nd
+        for nd in get_network_devices().values()
+        if nd.is_physical and nd.is_connected
+    }
+    if not devices:
+        send_notification("Network", "Nothing to disconnect")
         return
-    _ = run_cmd(["nmcli", "device", "disconnect", active_intervace])
-    return
+    choice: str | None = next(iter(devices))
+    if len(devices) > 1:
+        choice = menu_picker(list(devices), " [ Disconnect ] > ", backend)
+    if choice not in devices:
+        return
+    device = devices[choice]
+    _ = run_cmd(["nmcli", "device", "disconnect", device.name])
+    send_notification(device.connection, f"Disconnected {device.name}")
 
 
 def change_dns(backend: str):
@@ -224,28 +231,40 @@ def draw_bar(num: int, max: int, max_bar: int = 10) -> str:
 
 
 def send_notification(summary: str, body: str = ""):
-    _ = run_cmd(
-        [
-            "notify-send",
-            "--app-name=network-tui",
-            "--icon=network-wireless",
-            summary,
-            body,
-        ]
-    )
+    try:
+        _ = run_cmd(
+            [
+                "notify-send",
+                "--app-name=network-tui",
+                "--icon=network-wireless",
+                summary,
+                body,
+            ]
+        )
+    except CommandError:
+        pass  # a missing notification must not stop the script
 
-def get_password(backend: str) -> str:
-    password: str = ""
-    if backend == "fzf":
-        password = getpass.getpass(
-            "Enter Password (Keep Empty for no password): ", echo_char="*"
-        ).strip()  # change for rofi
-    elif backend == "rofi":
-       res = run_cmd(["rofi", "-dmenu", "-l", "0", "-password"])
-       password = res.stdout.splitlines()[0].strip()
 
-    return password
+def report_error(error: CommandError):
+    print(f"Error: {error}", file=sys.stderr)
+    send_notification("Network error", str(error))
 
+
+def get_password(backend: str) -> str | None:
+    """Ask for a password: empty means none, None means cancelled."""
+    if backend == "rofi":
+        proc = subprocess.run(
+            ["rofi", "-dmenu", "-l", "0", "-password", "-p", "Password"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    return getpass.getpass(
+        "Enter Password (Keep Empty for no password): ", echo_char="*"
+    ).strip()
 
 
 def connect_wifi(backend: str):
@@ -261,14 +280,19 @@ def connect_wifi(backend: str):
         return
     ssid = choice.split(delimiter)[0].strip()
     wifi = wifi_lists[ssid]
-    saved = run_cmd(["nmcli", "-t", "-f", "NAME", "connection"]).stdout.splitlines()
+    out = run_cmd(["nmcli", "-t", "-f", "NAME", "connection"]).stdout
+    saved = [split_terse(line)[0] for line in out.splitlines()]
     if wifi.ssid in saved:
         _ = run_cmd(["nmcli", "connection", "up", ssid])
     else:
         password = get_password(backend)
+        if password is None:
+            return
         if password:
+            # Sent on stdin, because arguments show up in the process list.
             _ = run_cmd(
-                ["nmcli", "device", "wifi", "connect", wifi.ssid, "password", password]
+                ["nmcli", "--ask", "device", "wifi", "connect", wifi.ssid],
+                stdin=f"{password}\n",
             )
         else:
             _ = run_cmd(["nmcli", "device", "wifi", "connect", wifi.ssid])
@@ -312,16 +336,22 @@ def main():
             choice = menu_picker(MAIN_MENU, prompt, backend)
             if choice is None or choice == MAIN_MENU[-1]:
                 return
-            if choice == MAIN_MENU[3]:
-                toggle_wifi_device()
-            if choice == MAIN_MENU[2]:
-                disconnect_wifi_conection()
-            if choice == MAIN_MENU[1]:
-                change_dns(backend)
-                return
-            if choice == MAIN_MENU[0]:
-                connect_wifi(backend)
-                return
+            try:
+                if choice == MAIN_MENU[3]:
+                    toggle_wifi_device()
+                if choice == MAIN_MENU[2]:
+                    disconnect_connection(backend)
+                if choice == MAIN_MENU[1]:
+                    change_dns(backend)
+                    return
+                if choice == MAIN_MENU[0]:
+                    connect_wifi(backend)
+                    return
+            except CommandError as e:
+                report_error(e)  # then show the menu again
+    except CommandError as e:
+        report_error(e)
+        sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
 

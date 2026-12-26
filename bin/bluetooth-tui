@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Connect, disconnect and pair Bluetooth devices from an fzf or rofi menu."""
+
+import argparse
+import codecs
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+SCAN_SECONDS = 10
+COMMAND_TIMEOUT = 30
+PAIR_TIMEOUT = 60
+
+MAC = r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"
+DEVICE_LINE = re.compile(rf"^Device ({MAC}) (.*)$", re.MULTILINE)
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+ANSI_CODE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+AGENT_PROMPT = re.compile(
+    r"\[agent\] ([^][]*(?:\(yes/no\)|Enter PIN code|Enter passkey[^:]*):)"
+)
+AGENT_CODE = re.compile(r"\[agent\] (?:Passkey|PIN code): *(\w+)")
+
+MAIN_MENU = [
+    "1. 󰂱  Connect / Disconnect",
+    "2. 󰂰  Scan for a new device",
+    "3. 󰈆  Exit",
+]
+
+
+class BluetoothError(Exception):
+    """A failure to show to the user, titled with the device it is about."""
+
+    def __init__(self, title: str, message: str):
+        super().__init__(f"{title}: {message}")
+        self.title: str = title
+        self.message: str = message
+
+
+def bluetoothctl(*args: str) -> subprocess.CompletedProcess[str]:
+    cmd = ["bluetoothctl", *args]
+    try:
+        return subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=COMMAND_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "timed out")
+
+
+def send_notification(summary: str, body: str, icon: str = "bluetooth"):
+    try:
+        _ = subprocess.run(
+            [
+                "notify-send",
+                "--app-name=bluetooth-tui",
+                f"--icon={icon}",
+                "--",
+                summary,
+                body,
+            ],
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except FileNotFoundError:
+        pass  # a missing notification must not stop the script
+
+
+def report(title: str, message: str):
+    print(f"{title}: {message}", flush=True)
+    send_notification(title, message)
+
+
+def report_error(error: BluetoothError):
+    print(f"Error: {error}", file=sys.stderr)
+    send_notification(error.title, error.message, "dialog-error")
+
+
+def menu_picker(options: list[str], prompt: str, backend: str) -> str | None:
+    if backend == "rofi":
+        cmd = ["rofi", "-dmenu", "-i", "-no-custom", "-l", "5", "-p", prompt]
+    else:
+        cmd = ["fzf", "--prompt", prompt, "--height", "40%", "--reverse", "--border"]
+
+    proc = subprocess.run(
+        cmd, input="\n".join(options), stdout=subprocess.PIPE, text=True, check=False
+    )
+    choice = proc.stdout.rstrip("\n")
+    return choice if proc.returncode == 0 and choice else None
+
+
+def ask_text(prompt: str, backend: str) -> str | None:
+    if backend == "rofi":
+        proc = subprocess.run(
+            ["rofi", "-dmenu", "-l", "0", "-p", prompt],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        return proc.stdout.strip() or None if proc.returncode == 0 else None
+    try:
+        return input(f"{prompt}: ").strip() or None
+    except EOFError:
+        return None
+
+
+def get_devices(*filters: str) -> dict[str, str]:
+    """Return MAC address -> name, e.g. for the "Paired" or "Connected" filter."""
+    out = bluetoothctl("devices", *filters).stdout
+    return {mac: CONTROL_CHARS.sub("", name) for mac, name in DEVICE_LINE.findall(out)}
+
+
+def pick_device(devices: dict[str, str], prompt: str, backend: str) -> str | None:
+    """Pick from MAC address -> label and return the MAC address."""
+    # The address keeps rows unique when two devices share a name.
+    rows = {f"{label}  {mac}": mac for mac, label in devices.items()}
+    choice = menu_picker(list(rows), prompt, backend)
+    return rows.get(choice) if choice else None
+
+
+def ensure_power():
+    if "Powered: yes" in bluetoothctl("show").stdout:
+        return
+    _ = bluetoothctl("power", "on")
+    if "Powered: yes" not in bluetoothctl("show").stdout:
+        raise BluetoothError("Bluetooth", "Could not turn on the Bluetooth adapter")
+
+
+def connect_device(mac: str, name: str):
+    print(f"Connecting to {name}...", flush=True)
+    if bluetoothctl("connect", mac).returncode != 0:
+        raise BluetoothError(name, "Could not connect")
+    report(name, "Connected")
+
+
+def disconnect_device(mac: str, name: str):
+    print(f"Disconnecting {name}...", flush=True)
+    if bluetoothctl("disconnect", mac).returncode != 0:
+        raise BluetoothError(name, "Could not disconnect")
+    report(name, "Disconnected")
+
+
+def toggle_device(backend: str) -> bool:
+    """Connect or disconnect a paired device. Return False if cancelled."""
+    paired = get_devices("Paired")
+    connected = get_devices("Connected")
+    if not paired:
+        raise BluetoothError("Bluetooth", "No paired devices")
+
+    labels = {
+        mac: f"{'*' if mac in connected else ' '} {paired[mac]}"
+        for mac in sorted(paired, key=lambda mac: mac not in connected)
+    }
+    mac = pick_device(labels, " [ Connect / Disconnect ] > ", backend)
+    if mac is None:
+        return False
+    if mac in connected:
+        disconnect_device(mac, paired[mac])
+    else:
+        connect_device(mac, paired[mac])
+    return True
+
+
+@contextmanager
+def stopping(proc: subprocess.Popen[bytes]) -> Iterator[subprocess.Popen[bytes]]:
+    """Stop the process when the block ends, however it ends."""
+    try:
+        yield proc
+    finally:
+        proc.terminate()
+        try:
+            _ = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _ = proc.wait()
+
+
+def answer_prompt(name: str, prompt: str, backend: str) -> str | None:
+    if "(yes/no)" in prompt:
+        question = prompt.partition(" (yes/no)")[0]
+        return menu_picker(["yes", "no"], f" [ {name}: {question}? ] > ", backend) or "no"
+    return ask_text(f"{name}: {prompt.rstrip(':')}", backend)
+
+
+def pair_device(mac: str, name: str, backend: str) -> bool:
+    """Pair in an interactive bluetoothctl session and return whether it worked.
+
+    One-shot "bluetoothctl pair" can't answer prompts. bluetoothctl makes the
+    adapter pairable while the session runs, and that is undone when it exits.
+    """
+    print(f"Pairing with {name}...", flush=True)
+    session = subprocess.Popen(
+        ["bluetoothctl"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    assert session.stdin and session.stdout
+    stdin, stdout = session.stdin.fileno(), session.stdout.fileno()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    deadline = time.monotonic() + PAIR_TIMEOUT
+    text, last_prompt, last_code = "", "", ""
+    sent = False
+
+    with stopping(session):
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([stdout], [], [], remaining)[0]:
+                break
+            data = os.read(stdout, 4096)
+            if not data:
+                break  # bluetoothctl exited
+            text = ANSI_CODE.sub("", text + decoder.decode(data))
+
+            # Prompts don't end in a newline, so the unfinished last line counts too.
+            *lines, text = text.split("\n")
+            for line in [*lines, text]:
+                if not sent and "Agent registered" in line:
+                    _ = os.write(stdin, f"pair {mac}\r".encode())
+                    sent = True
+                elif "Pairing successful" in line:
+                    return True
+                elif "Failed to pair" in line or f"{mac} not available" in line:
+                    return False
+                elif match := AGENT_PROMPT.search(line):
+                    # It is drawn again as the reply is echoed; answer it once.
+                    if match[1] == last_prompt:
+                        continue
+                    last_prompt = match[1]
+                    reply = answer_prompt(name, last_prompt, backend)
+                    if reply is None:
+                        return False
+                    _ = os.write(stdin, f"{reply}\r".encode())
+                    deadline = time.monotonic() + PAIR_TIMEOUT
+
+            for line in lines:
+                if (match := AGENT_CODE.search(line)) and match[1] != last_code:
+                    last_code = match[1]
+                    report(name, f"Type {last_code} on the device, then press Enter")
+    return False
+
+
+def scan_and_pick(backend: str) -> tuple[str, str] | None:
+    """Scan, then return the MAC address and name of the picked device."""
+    print(f"Scanning for {SCAN_SECONDS} seconds...", flush=True)
+    if backend == "rofi":
+        send_notification("Bluetooth", f"Scanning for {SCAN_SECONDS} seconds")
+
+    scan = subprocess.Popen(
+        ["bluetoothctl", "--timeout", "300", "scan", "on"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # Keep scanning while the list is open, so BlueZ doesn't forget the devices.
+    with stopping(scan):
+        try:
+            _ = scan.wait(timeout=SCAN_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass  # still scanning, as it should be
+        else:
+            raise BluetoothError("Bluetooth", "Scan failed")
+
+        paired = get_devices("Paired")
+        # A device without a name is listed with its address as the name.
+        found = {
+            mac: name
+            for mac, name in get_devices().items()
+            if mac not in paired and name and name != mac.replace(":", "-")
+        }
+        if not found:
+            raise BluetoothError("Bluetooth", "No new devices found")
+        mac = pick_device(found, " [ Select new device ] > ", backend)
+    return (mac, found[mac]) if mac else None
+
+
+def add_device(backend: str) -> bool:
+    """Scan, pair, trust and connect a new device. Return False if cancelled."""
+    picked = scan_and_pick(backend)
+    if picked is None:
+        return False
+    mac, name = picked
+    if not pair_device(mac, name, backend):
+        raise BluetoothError(name, "Could not pair")
+    if bluetoothctl("trust", mac).returncode != 0:
+        raise BluetoothError(name, "Paired, but could not trust it")
+    connect_device(mac, name)
+    return True
+
+
+def parse_argument() -> argparse.Namespace:
+    parser = argparse.ArgumentParser("bluetooth-tui", description=__doc__)
+    _ = parser.add_argument("-r", action="store_true", help="use rofi")
+    return parser.parse_args()
+
+
+def main():
+    backend = "rofi" if parse_argument().r else "fzf"
+    # Exit through SystemExit on SIGTERM, so a running scan is stopped too.
+    _ = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+    try:
+        for cmd in ["bluetoothctl", backend]:
+            if shutil.which(cmd) is None:
+                raise BluetoothError("bluetooth-tui", f'"{cmd}" is not installed')
+        ensure_power()
+
+        while True:
+            names = ", ".join(get_devices("Connected").values())
+            choice = menu_picker(MAIN_MENU, f" [ {names or 'Select'} ] > ", backend)
+            try:
+                if choice == MAIN_MENU[0]:
+                    done = toggle_device(backend)
+                elif choice == MAIN_MENU[1]:
+                    done = add_device(backend)
+                else:
+                    return
+                if done:
+                    return
+            except BluetoothError as e:
+                report_error(e)  # then show the menu again
+    except BluetoothError as e:
+        report_error(e)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
